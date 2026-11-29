@@ -55,8 +55,18 @@ describe("config", () => {
       expect(() => config.validator({ ...valid, include: 42 as any })).toThrow(/include/);
     });
 
-    it("rejects unknown extendTypes keys and non-string values", () => {
-      expect(() => config.validator({ ...valid, extendTypes: { Usr: "x: 1;" } as any })).toThrow(/Usr/);
+    it("accepts null filters", () => {
+      expect(() => config.validator({ ...valid, include: null as any, exclude: null as any })).not.toThrow();
+    });
+
+    it("warns about (but accepts) unknown extendTypes keys", () => {
+      const warn = jest.spyOn(console, "warn").mockImplementation(() => {});
+      expect(() => config.validator({ ...valid, extendTypes: { Usr: "x: 1;" } as any })).not.toThrow();
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("Usr"));
+      warn.mockRestore();
+    });
+
+    it("rejects non-string extendTypes values", () => {
       expect(() => config.validator({ ...valid, extendTypes: { User: { age: "number" } } as any })).toThrow(
         /extendTypes.User/
       );

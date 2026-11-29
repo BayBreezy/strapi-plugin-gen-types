@@ -52,6 +52,19 @@ export type GenTypesConfig = {
     FindMany?: string;
   };
   /**
+   * Also generate `<Name>Input` interfaces describing create/update payloads, where relations
+   * are document IDs (or connect/disconnect/set operations) and media fields are file IDs.
+   *
+   * @default false
+   */
+  inputTypes?: boolean;
+  /**
+   * When `singleFile` is false, also write an `index.ts` that re-exports every generated type
+   *
+   * @default false
+   */
+  indexFile?: boolean;
+  /**
    * Formatting options for generated files
    */
   prettier?: {
@@ -72,6 +85,8 @@ export default {
     include: env.array("GEN_TYPES_INCLUDE", []),
     exclude: env.array("GEN_TYPES_EXCLUDE", []),
     extendTypes: {},
+    inputTypes: env.bool("GEN_TYPES_INPUT_TYPES", false),
+    indexFile: env.bool("GEN_TYPES_INDEX_FILE", false),
     prettier: {
       singleQuote: env.bool("GEN_TYPES_SINGLE_QUOTE", true),
     },
@@ -80,20 +95,23 @@ export default {
     if (!config.outputLocation || typeof config.outputLocation !== "string") {
       throw new Error("gen-types: `outputLocation` is required and must be a string");
     }
+    // Only throw for values that would otherwise crash generation or produce invalid TypeScript.
     for (const key of ["include", "exclude"] as const) {
       const value = config[key];
-      if (value !== undefined && !Array.isArray(value) && typeof value !== "string") {
+      if (value != null && !Array.isArray(value) && typeof value !== "string") {
         throw new Error(`gen-types: \`${key}\` must be an array of glob patterns`);
       }
     }
-    if (config.extendTypes !== undefined) {
-      if (typeof config.extendTypes !== "object" || config.extendTypes === null) {
+    if (config.extendTypes != null) {
+      if (typeof config.extendTypes !== "object") {
         throw new Error("gen-types: `extendTypes` must be an object");
       }
       const allowed = ["User", "Role", "Media", "MediaFormat", "FindOne", "FindMany"];
       for (const [key, value] of Object.entries(config.extendTypes)) {
         if (!allowed.includes(key)) {
-          throw new Error(`gen-types: unknown \`extendTypes\` key "${key}". Allowed: ${allowed.join(", ")}`);
+          console.warn(
+            `[gen-types] Ignoring unknown \`extendTypes\` key "${key}". Allowed: ${allowed.join(", ")}`
+          );
         }
         if (value !== undefined && typeof value !== "string") {
           throw new Error(`gen-types: \`extendTypes.${key}\` must be a string of TypeScript properties`);
