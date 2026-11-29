@@ -2,9 +2,9 @@ import React from "react";
 import { Box, Flex, Typography, Button, IconButton, Alert, Divider } from "@strapi/design-system";
 import { Eye, ArrowsCounterClockwise } from "@strapi/icons";
 import { useIntl } from "react-intl";
-import { useNotification, Widget } from "@strapi/strapi/admin";
-import axios from "axios";
-import { pluginName } from "../pluginId";
+import { useFetchClient, useNotification, Widget } from "@strapi/strapi/admin";
+import { useNavigate } from "react-router-dom";
+import { PLUGIN_ID } from "../pluginId";
 import { getTranslation } from "../utils/getTranslation";
 import { StatRow } from "./StatRow";
 
@@ -25,6 +25,8 @@ interface GenTypesStats {
 export const GenTypesWidget = () => {
   const { formatMessage } = useIntl();
   const { toggleNotification } = useNotification();
+  const { get, post } = useFetchClient();
+  const navigate = useNavigate();
   const [stats, setStats] = React.useState<GenTypesStats | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [regenerating, setRegenerating] = React.useState(false);
@@ -32,7 +34,7 @@ export const GenTypesWidget = () => {
   const fetchStats = async () => {
     try {
       setLoading(true);
-      const { data } = await axios.get(`/${pluginName}/stats`);
+      const { data } = await get<GenTypesStats>(`/${PLUGIN_ID}/stats`);
       setStats(data);
     } catch (error) {
       console.error("Failed to fetch gen-types stats:", error);
@@ -51,7 +53,7 @@ export const GenTypesWidget = () => {
   const handleRegenerate = async () => {
     try {
       setRegenerating(true);
-      await axios.post(`/${pluginName}/regenerate`);
+      await post(`/${PLUGIN_ID}/regenerate`);
       toggleNotification({
         type: "success",
         message: formatMessage({
@@ -133,7 +135,7 @@ export const GenTypesWidget = () => {
             <ArrowsCounterClockwise />
           </IconButton>
           <IconButton
-            onClick={() => (window.location.href = `/admin/plugins/${pluginName}`)}
+            onClick={() => navigate(`/plugins/${PLUGIN_ID}`)}
             label={formatMessage({
               id: getTranslation("widget.view"),
               defaultMessage: "View Types",
@@ -145,7 +147,7 @@ export const GenTypesWidget = () => {
       </Flex>
 
       {stats.isProduction && (
-        <Alert variant="warning" style={{ marginBottom: 16 }}>
+        <Alert variant="warning" closeLabel="Close" style={{ marginBottom: 16 }}>
           {formatMessage({
             id: getTranslation("widget.production.warning"),
             defaultMessage: "Type generation is disabled in production mode",
@@ -154,7 +156,7 @@ export const GenTypesWidget = () => {
       )}
 
       {stats.status === "error" && stats.errorMessage && (
-        <Alert variant="danger" title="Generation Error" style={{ marginBottom: 16 }}>
+        <Alert variant="danger" title="Generation Error" closeLabel="Close" style={{ marginBottom: 16 }}>
           {stats.errorMessage}
         </Alert>
       )}

@@ -1,3 +1,11 @@
+const policies = [
+  "admin::isAuthenticatedAdmin",
+  {
+    name: "admin::hasPermissions",
+    config: { actions: ["plugin::gen-types.menu-link"] },
+  },
+];
+
 export default {
   admin: {
     type: "admin",
@@ -6,19 +14,19 @@ export default {
         method: "GET",
         path: "/",
         handler: "controller.index",
-        config: { auth: false, policies: [] },
+        config: { policies },
       },
       {
         method: "GET",
         path: "/stats",
         handler: "controller.getStats",
-        config: { auth: false, policies: [] },
+        config: { policies },
       },
       {
         method: "POST",
         path: "/regenerate",
         handler: "controller.regenerate",
-        config: { auth: false, policies: [] },
+        config: { policies },
       },
     ],
   },
