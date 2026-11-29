@@ -1,5 +1,46 @@
 # Changelog
 
+## v0.0.17
+
+[compare changes](https://github.com/BayBreezy/strapi-plugin-gen-types/compare/v0.0.16...v0.0.17)
+
+### 🚀 Enhancements
+
+- Generate type-only imports for verbatimModuleSyntax support ([10cc243](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/10cc243))
+- Add auto-generated file header, opt-in index.ts and input types ([23e2fec](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/23e2fec))
+- Add strapi-gen-types CLI with --check mode for CI ([1b2f2c4](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/1b2f2c4))
+
+### 🩹 Fixes
+
+- Standardize quote style in commitlint configuration ([3bd5961](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/3bd5961))
+- Make conditional filed in strapi optional in generated TS files ([af92054](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/af92054))
+- Make conditional filed in strapi optional in generated TS files ([4164397](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/4164397))
+- Make conditional filed in strapi optional in generated TS files ([a73f1d9](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/a73f1d9))
+- **security:** Require admin auth and plugin permission on admin routes ([9ba2bdb](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/9ba2bdb))
+- Correct type generation for real-world schemas ([f36c1a1](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/f36c1a1))
+- **config:** Only reject config values that would break generation ([465dc78](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/465dc78))
+
+### 📖 Documentation
+
+- Document type mapping, env vars, UID format and admin permissions ([6a4e816](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/6a4e816))
+- Document input types, index file and CLI ([a78840f](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/a78840f))
+
+### ✅ Tests
+
+- Cover attribute mapping, filters, config, routes and compile generated output ([ee8af7c](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/ee8af7c))
+- Cover header, index file, input types and CLI ([0ef39a8](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/0ef39a8))
+
+### 🤖 CI
+
+- Run format, type-check, tests, build and verify on pull requests ([58d3fec](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/58d3fec))
+- Update actions/checkout and actions/setup-node to v7 ([87eadc8](https://github.com/BayBreezy/strapi-plugin-gen-types/commit/87eadc8))
+
+### ❤️ Contributors
+
+- Behon Baker ([@BayBreezy](https://github.com/BayBreezy))
+- Youning <mqssong@foxmail.com>
+- Alyssenko ([@AlexandrLyssenko](https://github.com/AlexandrLyssenko))
+
 ## v0.0.16
 
 [compare changes](https://github.com/BayBreezy/strapi-plugin-gen-types/compare/v0.0.15...v0.0.16)
