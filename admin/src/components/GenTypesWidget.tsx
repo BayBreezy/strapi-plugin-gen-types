@@ -16,6 +16,7 @@ interface GenTypesStats {
   componentTypes: number;
   outputLocation: string;
   singleFile: boolean;
+  inputTypes?: boolean;
   errorMessage?: string;
   hasFilters: boolean;
   hasExtendedTypes: boolean;
@@ -176,6 +177,7 @@ export const GenTypesWidget = () => {
             <StatRow label="Filters" value="Active" valueColor="primary600" />
           </>
         )}
+        {stats.inputTypes && <StatRow label="Input Types" value="Yes" valueColor="primary600" />}
         {stats.hasExtendedTypes && (
           <>
             <StatRow label="Extended Types" value="Yes" valueColor="primary600" />

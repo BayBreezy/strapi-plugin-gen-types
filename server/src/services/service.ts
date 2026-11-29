@@ -12,13 +12,24 @@ import {
   buildMediaFormatFields,
   buildRoleFields,
   buildUserFields,
+  fileHeader,
   metaFields,
+  relationInputTypes,
 } from "../genTypes/constants";
 import { StrapiAttribute, StrapiSchema } from "../genTypes/types";
 
 type Patterns = string[] | string | undefined;
 
 export type ExtendTypes = GenTypesConfig["extendTypes"];
+
+export type GenerateOptions = {
+  /** Also generate `<Name>Input` interfaces for create/update payloads */
+  inputTypes?: boolean;
+  /** Write an `index.ts` re-exporting every type (multi-file mode only) */
+  indexFile?: boolean;
+};
+
+type ResolvedType = { type: string; imports: string[] };
 
 /**
  * A schema file discovered on disk, along with the names derived from it.
@@ -39,13 +50,50 @@ export type SchemaEntry = {
 
 const toInterfaceName = (name: string): string => _.upperFirst(_.camelCase(name));
 
-const constructImportLine = (model: string, quote: "'" | '"') =>
-  `import type { ${model} } from ${quote}./${_.camelCase(model)}${quote};`;
+/**
+ * The module (file name without extension) each built-in type lives in when `singleFile` is false.
+ */
+const builtInModules: Record<string, string> = {
+  Media: "media",
+  MediaFormat: "media",
+  User: "user",
+  Role: "role",
+  FindOne: "findOnePayload",
+  FindMany: "findManyPayload",
+  DocumentRef: "relationInput",
+  RelationOps: "relationInput",
+  SingleRelationInput: "relationInput",
+  ManyRelationInput: "relationInput",
+};
+
+const relationInputNames = ["DocumentRef", "RelationOps", "SingleRelationInput", "ManyRelationInput"];
+
+const inputName = (name: string) => `${name}Input`;
+
+/**
+ * Build `import type` statements, grouping names that come from the same module.
+ */
+const constructImports = (
+  names: string[],
+  quote: "'" | '"',
+  moduleFor: (name: string) => string = (name) => builtInModules[name] ?? _.camelCase(name)
+): string => {
+  const byModule = new Map<string, string[]>();
+  for (const name of names) {
+    const mod = moduleFor(name);
+    if (!byModule.has(mod)) byModule.set(mod, []);
+    if (!byModule.get(mod)!.includes(name)) byModule.get(mod)!.push(name);
+  }
+  return Array.from(byModule.entries())
+    .map(([mod, list]) => `import type { ${list.join(", ")} } from ${quote}./${mod}${quote};`)
+    .join("\n");
+};
 
 /**
  * Interfaces that are always emitted by the plugin (not derived from a schema file).
  */
 const builtInInterfaces = new Set(["Media", "MediaFormat", "User", "Role", "FindOne", "FindMany"]);
+const builtInInputInterfaces = new Set(relationInputNames);
 
 /**
  * Strapi plugin targets that map to one of the built-in interfaces.
@@ -248,6 +296,52 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
   };
 
   /**
+   * Resolve the TypeScript type of a Strapi attribute in a create/update payload.
+   * Relations become document references, media become file IDs and components use their `*Input` type.
+   */
+  const resolveInputAttribute = (
+    attribute: StrapiAttribute,
+    include?: Patterns,
+    exclude?: Patterns
+  ): ResolvedType => {
+    const plain = (type: string) => ({ type, imports: [] as string[] });
+
+    switch (attribute.type) {
+      case "media":
+        return plain(attribute.multiple ? "number[]" : "number | null");
+      case "component": {
+        if (!attribute.component) return plain("any");
+        const name = resolveComponentName(attribute.component, include, exclude);
+        if (!name) return plain("any");
+        const input = inputName(name);
+        return { type: attribute.repeatable ? `${input}[]` : `${input} | null`, imports: [input] };
+      }
+      case "dynamiczone": {
+        const components = attribute.components ?? [];
+        if (components.length === 0) return plain("any[]");
+        const imports: string[] = [];
+        const members = components.map((component) => {
+          const name = resolveComponentName(component, include, exclude);
+          const discriminator = `__component: ${JSON.stringify(component)}`;
+          if (!name) return `{ ${discriminator}; [key: string]: any }`;
+          const input = inputName(name);
+          if (!imports.includes(input)) imports.push(input);
+          return `(${input} & { ${discriminator} })`;
+        });
+        return { type: `Array<${members.join(" | ")}>`, imports };
+      }
+      case "relation": {
+        if (!attribute.target) return plain("any");
+        const isArray = !!attribute.relation && arrayRelations.has(attribute.relation);
+        const name = isArray ? "ManyRelationInput" : "SingleRelationInput";
+        return { type: name, imports: [name] };
+      }
+      default:
+        return resolveAttribute(attribute, include, exclude);
+    }
+  };
+
+  /**
    * Generate a TypeScript type for a Strapi attribute
    */
   const generateTypeForAttribute = (
@@ -285,6 +379,63 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     return { interfaceString, imports };
   };
 
+  /**
+   * Generate a `<Name>Input` interface describing the create/update payload for a schema.
+   * Fields that are required but have a default value are optional here.
+   */
+  const generateInputInterfaceFromSchema = (
+    modelName: string,
+    schema: StrapiSchema,
+    isComponent = false,
+    include?: Patterns,
+    exclude?: Patterns
+  ): { interfaceString: string; imports: string[] } => {
+    let interfaceString = `export interface ${inputName(toInterfaceName(modelName))} {\n`;
+    const imports: string[] = [];
+
+    if (isComponent) interfaceString += `  id?: number;\n`;
+
+    Object.entries(schema.attributes ?? {}).forEach(([key, attribute]) => {
+      const { type, imports: attributeImports } = resolveInputAttribute(attribute, include, exclude);
+      const isOptional = !attribute.required || !!attribute.conditions || attribute.default !== undefined;
+      interfaceString += `  ${key}${isOptional ? "?" : ""}: ${type};\n`;
+      attributeImports.forEach((name) => {
+        if (!imports.includes(name)) imports.push(name);
+      });
+    });
+
+    interfaceString += "};\n";
+
+    return { interfaceString, imports };
+  };
+
+  /**
+   * Generate the output interface (and, when enabled, the input interface) for a schema entry.
+   */
+  const generateEntry = (
+    entry: SchemaEntry,
+    include?: Patterns,
+    exclude?: Patterns,
+    options: GenerateOptions = {}
+  ) => {
+    const isComponent = entry.kind === "component";
+    const output = generateInterfaceFromSchema(entry.modelName, entry.schema, isComponent, include, exclude);
+    if (!options.inputTypes) return output;
+    const input = generateInputInterfaceFromSchema(
+      entry.modelName,
+      entry.schema,
+      isComponent,
+      include,
+      exclude
+    );
+    return {
+      interfaceString: `${output.interfaceString}\n${input.interfaceString}`,
+      imports: _.uniq([...output.imports, ...input.imports]),
+      inputString: input.interfaceString,
+      outputString: output.interfaceString,
+    };
+  };
+
   const readSchema = (file: string): StrapiSchema | null => {
     const schema = destr<StrapiSchema>(fs.readFileSync(file, "utf-8"));
     if (!schema || typeof schema !== "object" || typeof schema.attributes !== "object") {
@@ -298,7 +449,11 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
    * Discover component and content-type schemas that pass the include/exclude filters.
    * Components are returned first, then content types, each sorted by path.
    */
-  const collectSchemas = (include?: Patterns, exclude?: Patterns): SchemaEntry[] => {
+  const collectSchemas = (
+    include?: Patterns,
+    exclude?: Patterns,
+    options: GenerateOptions = {}
+  ): SchemaEntry[] => {
     const apiDir = path.join(process.cwd(), "src", "api");
     const componentsDir = path.join(process.cwd(), "src", "components");
     const entries: SchemaEntry[] = [];
@@ -343,18 +498,21 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     }
 
     // Warn about interface name collisions, which would silently overwrite each other
+    const builtIns = new Set([...builtInInterfaces, ...(options.inputTypes ? builtInInputInterfaces : [])]);
     const seen = new Map<string, string>();
+    const generatedNames = (entry: SchemaEntry) =>
+      options.inputTypes ? [entry.interfaceName, inputName(entry.interfaceName)] : [entry.interfaceName];
     for (const entry of entries) {
-      const clash = builtInInterfaces.has(entry.interfaceName)
-        ? "a built-in type"
-        : seen.get(entry.interfaceName);
-      if (clash) {
-        strapi.log.warn(
-          `[gen-types] ${entry.uid} generates interface "${entry.interfaceName}", which clashes with ${clash}. ` +
-            `Use the "exclude" option to skip one of them.`
-        );
+      for (const name of generatedNames(entry)) {
+        const clash = builtIns.has(name) ? "a built-in type" : seen.get(name);
+        if (clash) {
+          strapi.log.warn(
+            `[gen-types] ${entry.uid} generates interface "${name}", which clashes with ${clash}. ` +
+              `Use the "exclude" option to skip one of them.`
+          );
+        }
+        seen.set(name, entry.uid);
       }
-      seen.set(entry.interfaceName, entry.uid);
     }
 
     return entries;
@@ -374,17 +532,28 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
   const generateInterfaceStrings = (
     include?: Patterns,
     exclude?: Patterns,
-    extendTypes?: ExtendTypes
+    extendTypes?: ExtendTypes,
+    options: GenerateOptions = {}
   ): Record<string, string> => {
     const result: Record<string, string> = {};
-    for (const entry of collectSchemas(include, exclude)) {
+    for (const entry of collectSchemas(include, exclude, options)) {
+      const isComponent = entry.kind === "component";
       result[entry.interfaceName] = generateInterfaceFromSchema(
         entry.modelName,
         entry.schema,
-        entry.kind === "component",
+        isComponent,
         include,
         exclude
       ).interfaceString;
+      if (options.inputTypes) {
+        result[inputName(entry.interfaceName)] = generateInputInterfaceFromSchema(
+          entry.modelName,
+          entry.schema,
+          isComponent,
+          include,
+          exclude
+        ).interfaceString;
+      }
     }
     const builtIns = buildBuiltIns(extendTypes);
     result.Media = builtIns.media;
@@ -392,8 +561,12 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     result.Role = builtIns.role;
     result.FindOnePayload = builtIns.findOne;
     result.FindManyPayload = builtIns.findMany;
+    if (options.inputTypes) result.RelationInput = relationInputTypes;
     return result;
   };
+
+  const withHeader = (imports: string, body: string) =>
+    imports ? `${fileHeader}${imports}\n\n${body}` : `${fileHeader}\n${body}`;
 
   /**
    * Generate TypeScript interfaces from Strapi schema files and write them to disk
@@ -405,7 +578,8 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     clearOutput: boolean = false,
     include?: Patterns,
     exclude?: Patterns,
-    extendTypes?: ExtendTypes
+    extendTypes?: ExtendTypes,
+    options: GenerateOptions = {}
   ) => {
     try {
       const quoteSymbol = singleQuote === false ? `"` : `'`;
@@ -415,63 +589,78 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
         fs.rmSync(outPath, { recursive: true, force: true });
       }
 
-      const entries = collectSchemas(include, exclude);
+      const entries = collectSchemas(include, exclude, options);
       const builtIns = buildBuiltIns(extendTypes);
 
       if (singleFile) {
-        const declared = new Set([...builtInInterfaces, ...entries.map((e) => e.interfaceName)]);
+        const declared = new Set([
+          ...builtInInterfaces,
+          ...builtInInputInterfaces,
+          ...entries.map((e) => e.interfaceName),
+          ...(options.inputTypes ? entries.map((e) => inputName(e.interfaceName)) : []),
+        ]);
         const unresolved = new Set<string>();
         let body = "";
 
         for (const entry of entries) {
-          const { interfaceString, imports } = generateInterfaceFromSchema(
-            entry.modelName,
-            entry.schema,
-            entry.kind === "component",
-            include,
-            exclude
-          );
+          const { interfaceString, imports } = generateEntry(entry, include, exclude, options);
           body += `\n${interfaceString}`;
           imports.filter((name) => !declared.has(name)).forEach((name) => unresolved.add(name));
         }
 
         body += `\n${builtIns.media}\n${builtIns.user}\n${builtIns.role}\n${builtIns.findOne}\n${builtIns.findMany}`;
-
-        const importStatements = Array.from(unresolved)
-          .map((model) => constructImportLine(model, quoteSymbol))
-          .join("\n");
+        if (options.inputTypes) body += `\n${relationInputTypes}`;
 
         fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
-        fs.writeFileSync(outPath, importStatements ? `${importStatements}\n\n${body}` : body);
+        fs.writeFileSync(outPath, withHeader(constructImports(Array.from(unresolved), quoteSymbol), body));
         strapi.log.info(`Generated consolidated interfaces at ${outPath}`);
       } else {
         fs.mkdirSync(outPath, { recursive: true });
 
+        // Map every generated name to the file it lives in
+        const modules = new Map<string, string>();
         for (const entry of entries) {
-          const { interfaceString, imports } = generateInterfaceFromSchema(
-            entry.modelName,
-            entry.schema,
-            entry.kind === "component",
-            include,
-            exclude
+          modules.set(entry.interfaceName, entry.fileName);
+          modules.set(inputName(entry.interfaceName), entry.fileName);
+        }
+        const moduleFor = (name: string) => builtInModules[name] ?? modules.get(name) ?? _.camelCase(name);
+
+        for (const entry of entries) {
+          const { interfaceString, imports } = generateEntry(entry, include, exclude, options);
+          const importStatements = constructImports(
+            imports.filter((name) => moduleFor(name) !== entry.fileName),
+            quoteSymbol,
+            moduleFor
           );
-          const importStatements = imports
-            .filter((model) => model !== entry.interfaceName)
-            .map((model) => constructImportLine(model, quoteSymbol))
-            .join("\n");
           const outputFilePath = path.resolve(outPath, `${entry.fileName}.ts`);
-          fs.writeFileSync(outputFilePath, `${importStatements}\n\n${interfaceString}`);
+          fs.writeFileSync(outputFilePath, withHeader(importStatements, interfaceString));
           strapi.log.info(`Generated interface for ${entry.modelName} at ${outputFilePath}`);
         }
 
-        fs.writeFileSync(
-          path.resolve(outPath, "user.ts"),
-          constructImportLine("Role", quoteSymbol) + "\n" + builtIns.user
-        );
-        fs.writeFileSync(path.resolve(outPath, "role.ts"), builtIns.role);
-        fs.writeFileSync(path.resolve(outPath, "media.ts"), builtIns.media);
-        fs.writeFileSync(path.resolve(outPath, "findOnePayload.ts"), builtIns.findOne);
-        fs.writeFileSync(path.resolve(outPath, "findManyPayload.ts"), builtIns.findMany);
+        const builtInFiles: Record<string, string> = {
+          user: withHeader(constructImports(["Role"], quoteSymbol), builtIns.user),
+          role: withHeader("", builtIns.role),
+          media: withHeader("", builtIns.media),
+          findOnePayload: withHeader("", builtIns.findOne),
+          findManyPayload: withHeader("", builtIns.findMany),
+        };
+        if (options.inputTypes) builtInFiles.relationInput = withHeader("", relationInputTypes);
+
+        for (const [name, content] of Object.entries(builtInFiles)) {
+          fs.writeFileSync(path.resolve(outPath, `${name}.ts`), content);
+        }
+
+        if (options.indexFile) {
+          if (entries.some((e) => e.fileName === "index")) {
+            strapi.log.warn(`[gen-types] Skipping index.ts: a generated type already uses that file name.`);
+          } else {
+            const modulesToExport = _.uniq([...entries.map((e) => e.fileName), ...Object.keys(builtInFiles)]);
+            const exportLines = modulesToExport
+              .map((mod) => `export type * from ${quoteSymbol}./${mod}${quoteSymbol};`)
+              .join("\n");
+            fs.writeFileSync(path.resolve(outPath, "index.ts"), withHeader("", `${exportLines}\n`));
+          }
+        }
       }
 
       generationStats = {
@@ -489,6 +678,21 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
       throw error;
     }
   };
+
+  /**
+   * Generate types using a plugin config object (what `register`, the admin API and the CLI use)
+   */
+  const generateFromConfig = (config: GenTypesConfig) =>
+    generateInterfaces(
+      config.outputLocation,
+      !!config.singleFile,
+      config.prettier?.singleQuote,
+      !!config.clearOutput,
+      config.include,
+      config.exclude,
+      config.extendTypes,
+      { inputTypes: !!config.inputTypes, indexFile: !!config.indexFile }
+    );
 
   /**
    * Get generation statistics for the dashboard widget
@@ -519,6 +723,7 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
       componentTypes: componentCount,
       outputLocation: config?.outputLocation || "src/genTypes",
       singleFile: !!config?.singleFile,
+      inputTypes: !!config?.inputTypes,
       hasFilters,
       hasExtendedTypes,
       isProduction: process.env.NODE_ENV === "production",
@@ -531,8 +736,10 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => {
     generateTypeForAttribute,
     generateInterfaceFromSchema,
     collectSchemas,
+    generateInputInterfaceFromSchema,
     generateInterfaceStrings,
     generateInterfaces,
+    generateFromConfig,
     getGenerationStats,
   };
 };
