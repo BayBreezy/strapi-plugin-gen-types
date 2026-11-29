@@ -28,10 +28,24 @@ The following options are available:
 
 - `outputLocation` - The location where the types will be generated. Default: `src/genTypes`
 - `singleFile` - Whether to generate a single file for all types or separate files for each collection. Default: `false`
-- `include` - Glob patterns to include content types/components. Matches `api::name.name` and `component::category.name`
-- `exclude` - Glob patterns to exclude content types/components. Matches `api::name.name` and `component::category.name`
-- `clearOutput` - Remove the output file/folder before generating types. Default: `false`
+- `include` - Glob patterns to include content types/components. Matches `api::<api>.<contentType>` (e.g. `api::blog.post`) and `component::<category>.<name>`
+- `exclude` - Glob patterns to exclude content types/components. Same format as `include`
+- `clearOutput` - Remove the output file/folder before generating types. Default: `false`. For safety, the plugin refuses to clear the project root, `src`, `src/api`, `src/components`, `config`, `public` or `database`.
 - `extendTypes` - Add custom properties to built-in types. Accepts an object with keys: `User`, `Role`, `Media`, `MediaFormat`, `FindOne`, `FindMany`. Values should be TypeScript property definitions as strings.
+- `prettier.singleQuote` - Use single quotes in generated `import` statements. Default: `true`
+
+All generated imports are type-only (`import type { ... }`), so the output works with `verbatimModuleSyntax` and `isolatedModules`.
+
+The boolean and list options can also be set with environment variables:
+
+| Variable                    | Option                 | Example                           |
+| --------------------------- | ---------------------- | --------------------------------- |
+| `GEN_TYPES_OUTPUT_LOCATION` | `outputLocation`       | `types/strapi`                    |
+| `GEN_TYPES_SINGLE_FILE`     | `singleFile`           | `true`                            |
+| `GEN_TYPES_CLEAR_OUTPUT`    | `clearOutput`          | `true`                            |
+| `GEN_TYPES_INCLUDE`         | `include`              | `api::blog.*,component::shared.*` |
+| `GEN_TYPES_EXCLUDE`         | `exclude`              | `api::internal.*`                 |
+| `GEN_TYPES_SINGLE_QUOTE`    | `prettier.singleQuote` | `false`                           |
 
 When a referenced type is excluded, the attribute will be typed as `any` and no import is generated.
 Core Strapi types (`User`, `Role`) are always kept unless you explicitly exclude their UIDs.
@@ -61,9 +75,28 @@ export default ({ env }) => ({
 });
 ```
 
-The plugin will generate types for the collections found in the `api` folder of your Strapi project.
+The plugin will generate types for the content types found in `src/api/*/content-types/*/schema.json` and the components found in `src/components` of your Strapi project.
 
 It will also add a few extra interfaces like `User`, `Role`, `Media` etc.
+
+### Type mapping
+
+| Strapi attribute                                                    | Generated type                                                     |
+| ------------------------------------------------------------------- | ------------------------------------------------------------------ |
+| `string`, `text`, `richtext`, `email`, `password`, `uid`            | `string`                                                           |
+| `integer`, `biginteger`, `float`, `decimal`                         | `number`                                                           |
+| `boolean`                                                           | `boolean`                                                          |
+| `date`, `datetime`, `time`                                          | `Date \| string`                                                   |
+| `json`                                                              | `Record<string, any>`                                              |
+| `blocks`                                                            | `any[]` (compatible with `BlocksContent` from the blocks renderer) |
+| `enumeration`                                                       | union of string literals, e.g. `"draft" \| "published"`            |
+| `media`                                                             | `Media \| null` / `Media[] \| null`                                |
+| `component`                                                         | `SharedSeo \| null` / `SharedSeo[] \| null`                        |
+| `dynamiczone`                                                       | `Array<(SharedQuote & { __component: "shared.quote" }) \| ...>`    |
+| `relation` (`oneToMany`, `manyToMany`, `manyWay`, `morphMany`, ...) | `Article[] \| null`                                                |
+| `relation` (`oneToOne`, `manyToOne`, `oneWay`, ...)                 | `Article \| null`                                                  |
+
+Relations to `plugin::users-permissions.user`, `plugin::users-permissions.role` and `plugin::upload.file` use the built-in `User`, `Role` and `Media` interfaces. Relations to other plugin or admin content types (and to anything excluded by your filters) are typed as `any`.
 
 ### Extending Built-in Types
 
@@ -120,6 +153,8 @@ This widget helps you monitor type generation status during development and quic
 ## Admin UI
 
 The plugin will add a new menu item `Generated Types`. This page will show the generated interfaces.
+
+Access to the page, the widget and the plugin's admin API requires an authenticated admin user with the **"Allow access to the Gen Types interface"** permission (Settings → Roles → Plugins → Gen Types). Super Admins have it by default.
 
 You can expand each interface to see the fields and their types.
 
