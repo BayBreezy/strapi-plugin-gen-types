@@ -1,9 +1,8 @@
 import { useIntl } from "react-intl";
 import { Divider, Grid, Accordion, Box, IconButton, Tooltip, Button } from "@strapi/design-system";
 import { Duplicate } from "@strapi/icons";
-import { Page, Layouts } from "@strapi/admin/strapi-admin";
-import { useNotification } from "@strapi/strapi/admin";
-import { getInterfaces } from "../services";
+import { Layouts, Page, useFetchClient, useNotification } from "@strapi/strapi/admin";
+import { PLUGIN_ID } from "../pluginId";
 import { getTranslation } from "../utils/getTranslation";
 import React from "react";
 import { LightAsync as SyntaxHighlighter } from "react-syntax-highlighter";
@@ -11,47 +10,40 @@ import ts from "react-syntax-highlighter/dist/esm/languages/hljs/typescript";
 import darkTheme from "react-syntax-highlighter/dist/esm/styles/hljs/shades-of-purple";
 import lightTheme from "react-syntax-highlighter/dist/esm/styles/hljs/xcode";
 
+SyntaxHighlighter.registerLanguage("typescript", ts);
+
 const HomePage = () => {
-  SyntaxHighlighter.registerLanguage("typescript", ts);
   const { formatMessage } = useIntl();
   const { toggleNotification } = useNotification();
+  const { get } = useFetchClient();
   const [apiResponse, setApiResponse] = React.useState<Record<string, string>>();
+  const [hasError, setHasError] = React.useState(false);
   const [theme, setTheme] = React.useState(lightTheme);
 
   React.useEffect(() => {
-    const fetchInterfaces = async () => {
-      const response = await getInterfaces();
-      setApiResponse(response);
-    };
-
-    fetchInterfaces();
+    get<Record<string, string>>(`/${PLUGIN_ID}`)
+      .then(({ data }) => setApiResponse(data))
+      .catch(() => setHasError(true));
   }, []);
 
   React.useEffect(() => {
-    const storedTheme = localStorage.getItem("STRAPI_THEME");
-
-    const updateTheme = () => {
-      if (storedTheme === "light") {
-        setTheme(lightTheme);
-      } else if (storedTheme === "dark") {
-        setTheme(darkTheme);
-      } else if (storedTheme === "system") {
-        const systemDarkMode = window.matchMedia("(prefers-color-scheme: dark)").matches;
-        setTheme(systemDarkMode ? darkTheme : lightTheme);
-      }
-    };
-
-    updateTheme();
-
-    // Listen for changes in system preference in case user changes it
+    // Strapi stores the admin theme as "light" | "dark" | "system" (unset means "system")
+    const storedTheme = localStorage.getItem("STRAPI_THEME") ?? "system";
     const mediaQuery = window.matchMedia("(prefers-color-scheme: dark)");
-    const handleSystemThemeChange = (e: any) => {
-      if (storedTheme === "system") {
-        setTheme(e.matches ? darkTheme : lightTheme);
-      }
-    };
 
-    mediaQuery.onchange = handleSystemThemeChange;
+    if (storedTheme === "light") {
+      setTheme(lightTheme);
+      return;
+    }
+    if (storedTheme === "dark") {
+      setTheme(darkTheme);
+      return;
+    }
+
+    setTheme(mediaQuery.matches ? darkTheme : lightTheme);
+    const handleSystemThemeChange = (e: MediaQueryListEvent) => setTheme(e.matches ? darkTheme : lightTheme);
+    mediaQuery.addEventListener("change", handleSystemThemeChange);
+    return () => mediaQuery.removeEventListener("change", handleSystemThemeChange);
   }, []);
 
   const copyAllInterfaces = () => {
@@ -126,14 +118,16 @@ const HomePage = () => {
       />
       <Layouts.Content>
         <Divider style={{ marginBottom: "50px" }} />
-        {!apiResponse ? (
+        {hasError ? (
+          <Page.Error />
+        ) : !apiResponse ? (
           <Page.Loading />
         ) : (
           <Grid.Root gap={5} style={{ alignItems: "start", paddingBottom: "30px" }}>
             {apiResponse &&
               Object.entries(apiResponse).map(([key, value], idx) => (
                 <Grid.Item col={6} key={key}>
-                  <Accordion.Root defaultValue={idx == 0 && key} style={{ width: "100%" }}>
+                  <Accordion.Root defaultValue={idx === 0 ? key : undefined} style={{ width: "100%" }}>
                     <Accordion.Item value={key}>
                       <Accordion.Header>
                         <Accordion.Trigger
