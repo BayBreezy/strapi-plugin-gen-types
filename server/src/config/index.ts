@@ -67,18 +67,38 @@ export type GenTypesConfig = {
 export default {
   default: ({ env }) => ({
     outputLocation: env("GEN_TYPES_OUTPUT_LOCATION", "src/genTypes"),
-    singleFile: env("GEN_TYPES_SINGLE_FILE", false),
-    clearOutput: env("GEN_TYPES_CLEAR_OUTPUT", false),
-    include: env("GEN_TYPES_INCLUDE", []),
-    exclude: env("GEN_TYPES_EXCLUDE", []),
+    singleFile: env.bool("GEN_TYPES_SINGLE_FILE", false),
+    clearOutput: env.bool("GEN_TYPES_CLEAR_OUTPUT", false),
+    include: env.array("GEN_TYPES_INCLUDE", []),
+    exclude: env.array("GEN_TYPES_EXCLUDE", []),
     extendTypes: {},
     prettier: {
-      singleQuote: env("GEN_TYPES_SINGLE_QUOTE", true),
+      singleQuote: env.bool("GEN_TYPES_SINGLE_QUOTE", true),
     },
   }),
   validator(config: GenTypesConfig) {
-    if (!config.outputLocation) {
-      throw new Error("OUTPUT_LOCATION is required for Gen Types to work");
+    if (!config.outputLocation || typeof config.outputLocation !== "string") {
+      throw new Error("gen-types: `outputLocation` is required and must be a string");
+    }
+    for (const key of ["include", "exclude"] as const) {
+      const value = config[key];
+      if (value !== undefined && !Array.isArray(value) && typeof value !== "string") {
+        throw new Error(`gen-types: \`${key}\` must be an array of glob patterns`);
+      }
+    }
+    if (config.extendTypes !== undefined) {
+      if (typeof config.extendTypes !== "object" || config.extendTypes === null) {
+        throw new Error("gen-types: `extendTypes` must be an object");
+      }
+      const allowed = ["User", "Role", "Media", "MediaFormat", "FindOne", "FindMany"];
+      for (const [key, value] of Object.entries(config.extendTypes)) {
+        if (!allowed.includes(key)) {
+          throw new Error(`gen-types: unknown \`extendTypes\` key "${key}". Allowed: ${allowed.join(", ")}`);
+        }
+        if (value !== undefined && typeof value !== "string") {
+          throw new Error(`gen-types: \`extendTypes.${key}\` must be a string of TypeScript properties`);
+        }
+      }
     }
   },
 };

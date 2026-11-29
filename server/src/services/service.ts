@@ -2,7 +2,7 @@ import type { Core } from "@strapi/strapi";
 import { destr } from "destr";
 import fs from "fs";
 import _ from "lodash";
-import micromatch from "micromatch";
+import picomatch from "picomatch";
 import path from "path";
 import type { GenTypesConfig } from "../config";
 import {
@@ -14,57 +14,116 @@ import {
   buildUserFields,
   metaFields,
 } from "../genTypes/constants";
-import { pluginName, StrapiAttribute, StrapiSchema } from "../genTypes/types";
+import { StrapiAttribute, StrapiSchema } from "../genTypes/types";
+
+type Patterns = string[] | string | undefined;
+
+export type ExtendTypes = GenTypesConfig["extendTypes"];
+
+/**
+ * A schema file discovered on disk, along with the names derived from it.
+ */
+export type SchemaEntry = {
+  kind: "api" | "component";
+  /** Strapi UID used for include/exclude matching, e.g. `api::blog.post` or `component::shared.seo` */
+  uid: string;
+  /** Raw model name, e.g. `post` or `shared.seo` */
+  modelName: string;
+  /** Name of the generated interface, e.g. `Post` or `SharedSeo` */
+  interfaceName: string;
+  /** Base name (no extension) of the generated file when not using `singleFile`, e.g. `sharedSeo` */
+  fileName: string;
+  schema: StrapiSchema;
+  file: string;
+};
+
+const toInterfaceName = (name: string): string => _.upperFirst(_.camelCase(name));
 
 const constructImportLine = (model: string, quote: "'" | '"') =>
   `import type { ${model} } from ${quote}./${_.camelCase(model)}${quote};`;
 
-const getApiUidFromSchemaFile = (schemaFile: string): string => {
+/**
+ * Interfaces that are always emitted by the plugin (not derived from a schema file).
+ */
+const builtInInterfaces = new Set(["Media", "MediaFormat", "User", "Role", "FindOne", "FindMany"]);
+
+/**
+ * Strapi plugin targets that map to one of the built-in interfaces.
+ */
+const builtInTargets: Record<string, string> = {
+  "plugin::users-permissions.user": "User",
+  "plugin::users-permissions.role": "Role",
+  "plugin::upload.file": "Media",
+};
+
+/**
+ * Core UIDs are kept even when `include` filters are used, unless they are explicitly excluded.
+ */
+const coreUids = new Set(Object.keys(builtInTargets));
+
+const arrayRelations = new Set(["oneToMany", "manyToMany", "manyWay", "morphMany", "morphToMany"]);
+
+const normalizePatterns = (patterns?: Patterns): string[] => {
+  if (!patterns) return [];
+  if (Array.isArray(patterns)) return patterns.filter(Boolean);
+  return [patterns].filter(Boolean);
+};
+
+const isMatch = (uid: string, patterns: string[]): boolean =>
+  patterns.length > 0 && picomatch.isMatch(uid, patterns);
+
+export const matchesFilters = (uid: string, include?: Patterns, exclude?: Patterns): boolean => {
+  const includeList = normalizePatterns(include);
+  const excludeList = normalizePatterns(exclude);
+
+  if (coreUids.has(uid)) {
+    return !isMatch(uid, excludeList);
+  }
+  if (includeList.length > 0 && !isMatch(uid, includeList)) {
+    return false;
+  }
+  return !isMatch(uid, excludeList);
+};
+
+/**
+ * Derive the Strapi UID for an API schema file.
+ *
+ * `src/api/blog/content-types/post/schema.json` -> `api::blog.post`
+ * Falls back to `api::<folder>.<folder>` for non-standard layouts.
+ */
+export const getApiUidFromSchemaFile = (schemaFile: string, apiDir?: string): string => {
+  if (apiDir) {
+    const parts = path.relative(apiDir, schemaFile).split(path.sep);
+    if (parts.length === 4 && parts[1] === "content-types") {
+      return `api::${parts[0]}.${parts[2]}`;
+    }
+  }
   const modelName = path.basename(path.dirname(schemaFile));
   return `api::${modelName}.${modelName}`;
 };
 
-const getComponentUidFromSchemaFile = (schemaFile: string): string => {
+export const getComponentUidFromSchemaFile = (schemaFile: string): string => {
   const category = path.basename(path.dirname(schemaFile));
   const name = path.parse(schemaFile).name;
   return `component::${category}.${name}`;
 };
 
-const normalizePatterns = (patterns?: string[] | string): string[] => {
-  if (!patterns) {
-    return [];
+/**
+ * Refuse to recursively delete anything that looks like the project itself.
+ */
+const assertSafeToClear = (outPath: string) => {
+  const cwd = process.cwd();
+  const resolved = path.resolve(outPath);
+  const protectedPaths = ["", "src", "src/api", "src/components", "config", "public", "database"].map((p) =>
+    path.resolve(cwd, p)
+  );
+  const isAncestorOfCwd = cwd === resolved || cwd.startsWith(resolved + path.sep);
+  if (isAncestorOfCwd || protectedPaths.includes(resolved)) {
+    throw new Error(
+      `Refusing to clear "${outPath}": it resolves to a protected project directory. Check your gen-types "outputLocation".`
+    );
   }
-  if (Array.isArray(patterns)) {
-    return patterns.filter(Boolean);
-  }
-  return [patterns].filter(Boolean);
 };
-
-const coreUids = new Set(["plugin::users-permissions.user", "plugin::users-permissions.role"]);
-
-const isCoreUid = (uid: string): boolean => coreUids.has(uid);
-
-const matchesFilters = (uid: string, include?: string[] | string, exclude?: string[] | string): boolean => {
-  const includeList = normalizePatterns(include);
-  const excludeList = normalizePatterns(exclude);
-
-  if (isCoreUid(uid)) {
-    return !(excludeList.length > 0 && micromatch.isMatch(uid, excludeList));
-  }
-
-  if (includeList.length > 0 && !micromatch.isMatch(uid, includeList)) {
-    return false;
-  }
-
-  if (excludeList.length > 0 && micromatch.isMatch(uid, excludeList)) {
-    return false;
-  }
-
-  return true;
-};
-
-const shouldIncludeUid = (uid: string, include?: string[] | string, exclude?: string[] | string): boolean =>
-  matchesFilters(uid, include, exclude);
 
 // In-memory stats tracker
 let generationStats = {
@@ -73,44 +132,58 @@ let generationStats = {
   errorMessage: undefined as string | undefined,
 };
 
-const service = ({ strapi }: { strapi: Core.Strapi }) => ({
+const service = ({ strapi }: { strapi: Core.Strapi }) => {
   /**
-   * Walk a directory and return an array of file paths
-   * @param dir - The directory to walk
-   * @returns An array of file paths
+   * Walk a directory and return a sorted array of `.json` file paths
    */
-  walkDirectory: (dir: string): string[] => {
+  const walkDirectory = (dir: string): string[] => {
     let results: string[] = [];
-    const list = fs.readdirSync(dir);
-    list.forEach((file) => {
+    for (const file of fs.readdirSync(dir).sort()) {
       const filePath = path.resolve(dir, file);
       const stat = fs.statSync(filePath);
-      if (stat && stat.isDirectory()) {
-        results = results.concat(strapi.service(`plugin::${pluginName}.service`).walkDirectory(filePath));
+      if (stat.isDirectory()) {
+        results = results.concat(walkDirectory(filePath));
       } else if (file.endsWith(".json")) {
         results.push(filePath);
       }
-    });
+    }
     return results;
-  },
+  };
+
   /**
    * Get the model name from the target string
    *
    * @param target The target string (e.g., 'api::patient.patient')
    * @returns The model name (e.g., 'Patient')
    */
-  getModelNameFromTarget: (target: string): string => {
-    const parts = target.split(".").pop();
-    return _.upperFirst(_.camelCase(parts));
-  },
+  const getModelNameFromTarget = (target: string): string => toInterfaceName(target.split(".").pop() ?? "");
+
   /**
-   * Generate a TypeScript type for a Strapi attribute
+   * Resolve the interface name a relation target should point to, or `null` when the target
+   * is not something this plugin generates (or is filtered out).
    */
-  generateTypeForAttribute: (
+  const resolveTargetName = (target: string, include?: Patterns, exclude?: Patterns): string | null => {
+    if (!matchesFilters(target, include, exclude)) return null;
+    if (builtInTargets[target]) return builtInTargets[target];
+    if (target.startsWith("api::")) return getModelNameFromTarget(target);
+    return null;
+  };
+
+  const resolveComponentName = (component: string, include?: Patterns, exclude?: Patterns): string | null => {
+    if (!matchesFilters(`component::${component}`, include, exclude)) return null;
+    return toInterfaceName(component);
+  };
+
+  /**
+   * Resolve the TypeScript type of a Strapi attribute and the interfaces it references.
+   */
+  const resolveAttribute = (
     attribute: StrapiAttribute,
-    include?: string[] | string,
-    exclude?: string[] | string
-  ): string => {
+    include?: Patterns,
+    exclude?: Patterns
+  ): { type: string; imports: string[] } => {
+    const plain = (type: string) => ({ type, imports: [] as string[] });
+
     switch (attribute.type) {
       case "string":
       case "text":
@@ -118,431 +191,324 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => ({
       case "password":
       case "richtext":
       case "uid":
-        return "string";
+        return plain("string");
       case "number":
       case "integer":
       case "biginteger":
       case "float":
       case "decimal":
-        return "number";
+        return plain("number");
       case "boolean":
-        return "boolean";
+        return plain("boolean");
       case "date":
       case "datetime":
       case "time":
-        return "Date | string";
+        return plain("Date | string");
       case "json":
-        return "Record<string, any>";
+        return plain("Record<string, any>");
+      case "blocks":
+        return plain("any[]");
       case "enumeration":
-        return attribute.enum ? attribute.enum.map((val) => `"${val}"`).join(" | ") : "string";
+        return plain(
+          attribute.enum && attribute.enum.length > 0
+            ? attribute.enum.map((val) => JSON.stringify(String(val))).join(" | ")
+            : "string"
+        );
       case "media":
-        if (attribute.multiple) {
-          return "Media[] | null";
-        }
-        return "Media | null";
-      case "component":
-        if (attribute.component) {
-          const componentUid = `component::${attribute.component}`;
-          if (!shouldIncludeUid(componentUid, include, exclude)) {
-            return "any";
-          }
-        }
-        const componentName = _.upperFirst(_.camelCase(attribute.component));
-        if (attribute.repeatable) {
-          return `${componentName}[] | null`;
-        }
-        return `${componentName} | null`;
-      case "relation":
-        // For relations, use the target to determine the type (model name)
-        if (attribute.target) {
-          if (!shouldIncludeUid(attribute.target, include, exclude)) {
-            return "any";
-          }
-          const relatedModel = strapi
-            .service(`plugin::${pluginName}.service`)
-            .getModelNameFromTarget(attribute.target);
-          if (attribute.relation === "oneToMany" || attribute.relation === "manyToMany") {
-            return `${relatedModel}[] | null`; // Array for many-to-one/many-to-many
-          }
-          return `${relatedModel} | null`; // Single relation
-        }
-        return "any";
+        return { type: attribute.multiple ? "Media[] | null" : "Media | null", imports: ["Media"] };
+      case "component": {
+        if (!attribute.component) return plain("any");
+        const name = resolveComponentName(attribute.component, include, exclude);
+        if (!name) return plain("any");
+        return { type: attribute.repeatable ? `${name}[] | null` : `${name} | null`, imports: [name] };
+      }
+      case "dynamiczone": {
+        const components = attribute.components ?? [];
+        if (components.length === 0) return plain("any[]");
+        const imports: string[] = [];
+        const members = components.map((component) => {
+          const name = resolveComponentName(component, include, exclude);
+          const discriminator = `__component: ${JSON.stringify(component)}`;
+          if (!name) return `{ ${discriminator}; [key: string]: any }`;
+          if (!imports.includes(name)) imports.push(name);
+          return `(${name} & { ${discriminator} })`;
+        });
+        return { type: `Array<${members.join(" | ")}>`, imports };
+      }
+      case "relation": {
+        if (!attribute.target) return plain("any");
+        const name = resolveTargetName(attribute.target, include, exclude);
+        if (!name) return plain("any");
+        const isArray = !!attribute.relation && arrayRelations.has(attribute.relation);
+        return { type: isArray ? `${name}[] | null` : `${name} | null`, imports: [name] };
+      }
       default:
-        return "any";
+        return plain("any");
     }
-  },
-  // Generate TypeScript interface from Strapi schema
-  generateInterfaceFromSchema: (
+  };
+
+  /**
+   * Generate a TypeScript type for a Strapi attribute
+   */
+  const generateTypeForAttribute = (
+    attribute: StrapiAttribute,
+    include?: Patterns,
+    exclude?: Patterns
+  ): string => resolveAttribute(attribute, include, exclude).type;
+
+  /**
+   * Generate a TypeScript interface from a Strapi schema
+   */
+  const generateInterfaceFromSchema = (
     modelName: string,
     schema: StrapiSchema,
     isComponent = false,
-    include?: string[] | string,
-    exclude?: string[] | string
+    include?: Patterns,
+    exclude?: Patterns
   ): { interfaceString: string; imports: string[] } => {
-    let interfaceString = `export interface ${_.upperFirst(_.camelCase(modelName))} {`;
+    let interfaceString = `export interface ${toInterfaceName(modelName)} {`;
+    const imports: string[] = [];
 
-    // Collect imports for relations
-    let imports: string[] = [];
-    if (isComponent) {
-      interfaceString += `\n  id?: number;\n`;
-    } else {
-      // Add meta fields if schema is not a component
-      interfaceString += metaFields;
-    }
-    // Add attributes
-    Object.entries(schema.attributes).forEach(([key, attribute]) => {
-      const tsType = strapi
-        .service(`plugin::${pluginName}.service`)
-        .generateTypeForAttribute(attribute, include, exclude);
+    interfaceString += isComponent ? `\n  id?: number;\n` : metaFields;
+
+    Object.entries(schema.attributes ?? {}).forEach(([key, attribute]) => {
+      const { type, imports: attributeImports } = resolveAttribute(attribute, include, exclude);
       const isOptional = !attribute.required || !!attribute.conditions;
-      interfaceString += `  ${key}${isOptional ? "?" : ""}: ${tsType};\n`;
-
-      // Handle relations and add necessary imports
-      if (attribute.type === "relation" && attribute.target) {
-        if (!shouldIncludeUid(attribute.target, include, exclude)) {
-          return;
-        }
-        const relatedModel = strapi
-          .service(`plugin::${pluginName}.service`)
-          .getModelNameFromTarget(attribute.target);
-        if (!imports.includes(relatedModel)) {
-          imports.push(relatedModel);
-        }
-      }
-      // Handle media fields and add necessary imports
-      // Ensure it is not already in the imports
-      if (attribute.type === "media") {
-        if (!imports.includes("Media")) {
-          imports.push("Media");
-        }
-      }
-      // for components, add the component import
-      if (attribute.type === "component" && attribute.component) {
-        const componentUid = `component::${attribute.component}`;
-        if (!shouldIncludeUid(componentUid, include, exclude)) {
-          return;
-        }
-        // replace the dots(.) with _ and then convert to camelCase
-        const componentName = _.upperFirst(_.camelCase(attribute.component.replace(/\./g, "_")));
-        if (!imports.includes(componentName)) {
-          imports.push(componentName);
-        }
-      }
+      interfaceString += `  ${key}${isOptional ? "?" : ""}: ${type};\n`;
+      attributeImports.forEach((name) => {
+        if (!imports.includes(name)) imports.push(name);
+      });
     });
 
     interfaceString += "};\n";
 
     return { interfaceString, imports };
-  },
-  generateInterfaceStrings: (
-    include?: string[] | string,
-    exclude?: string[] | string,
-    extendTypes?: {
-      User?: string;
-      Role?: string;
-      Media?: string;
-      MediaFormat?: string;
-      FindOne?: string;
-      FindMany?: string;
+  };
+
+  const readSchema = (file: string): StrapiSchema | null => {
+    const schema = destr<StrapiSchema>(fs.readFileSync(file, "utf-8"));
+    if (!schema || typeof schema !== "object" || typeof schema.attributes !== "object") {
+      strapi.log.warn(`[gen-types] Skipping ${file}: not a valid schema (missing "attributes").`);
+      return null;
     }
-  ) => {
-    const apiDir = `${process.cwd()}/src/api`;
-    const componentsDir = `${process.cwd()}/src/components`;
+    return schema;
+  };
 
-    let schemaFiles = [];
-    if (fs.existsSync(apiDir))
-      schemaFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(apiDir);
-    let componentSchemaFiles = [];
-    if (fs.existsSync(componentsDir))
-      componentSchemaFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(componentsDir);
-
-    schemaFiles = schemaFiles.filter((schemaFile) =>
-      matchesFilters(getApiUidFromSchemaFile(schemaFile), include, exclude)
-    );
-    componentSchemaFiles = componentSchemaFiles.filter((schemaFile) =>
-      matchesFilters(getComponentUidFromSchemaFile(schemaFile), include, exclude)
-    );
-
-    const holdingArray = new Map();
-    componentSchemaFiles.forEach((schemaFile) => {
-      const schemaJson = fs.readFileSync(schemaFile, "utf-8");
-      const schema: StrapiSchema = destr(schemaJson);
-      const modelName = path.basename(path.dirname(schemaFile)); // Use parent folder name as model name
-
-      // Generate the TypeScript interface
-      const { interfaceString, imports } = strapi
-        .service(`plugin::${pluginName}.service`)
-        .generateInterfaceFromSchema(modelName, schema, true, include, exclude);
-
-      const recordTitle = _.upperFirst(_.camelCase(modelName));
-
-      // add to holding array
-      holdingArray.set(recordTitle, interfaceString);
-    });
-    schemaFiles.forEach((schemaFile) => {
-      const schemaJson = fs.readFileSync(schemaFile, "utf-8");
-      const schema: StrapiSchema = destr(schemaJson);
-      const modelName = path.basename(path.dirname(schemaFile)); // Use parent folder name as model name
-
-      // Generate the TypeScript interface
-      const { interfaceString, imports } = strapi
-        .service(`plugin::${pluginName}.service`)
-        .generateInterfaceFromSchema(modelName, schema, false, include, exclude);
-
-      const recordTitle = _.upperFirst(_.camelCase(modelName));
-
-      // add to holding array
-      holdingArray.set(recordTitle, interfaceString);
-    });
-    // Add other interfaces to the holding array with custom fields
-    const mediaFieldsWithCustom =
-      buildMediaFields(extendTypes?.Media) + "\n" + buildMediaFormatFields(extendTypes?.MediaFormat);
-    const userFieldsWithCustom = buildUserFields(extendTypes?.User);
-    const roleFieldsWithCustom = buildRoleFields(extendTypes?.Role);
-    const findOnePayloadWithCustom = buildFindOnePayload(extendTypes?.FindOne);
-    const findManyPayloadWithCustom = buildFindManyPayload(extendTypes?.FindMany);
-
-    holdingArray.set("Media", mediaFieldsWithCustom);
-    holdingArray.set("User", userFieldsWithCustom);
-    holdingArray.set("Role", roleFieldsWithCustom);
-    holdingArray.set("FindOnePayload", findOnePayloadWithCustom);
-    holdingArray.set("FindManyPayload", findManyPayloadWithCustom);
-
-    // return the map as an array
-    return Object.fromEntries(holdingArray);
-  },
   /**
-   * Generate TypeScript interfaces from Strapi schema files
+   * Discover component and content-type schemas that pass the include/exclude filters.
+   * Components are returned first, then content types, each sorted by path.
    */
-  generateInterfaces: (
+  const collectSchemas = (include?: Patterns, exclude?: Patterns): SchemaEntry[] => {
+    const apiDir = path.join(process.cwd(), "src", "api");
+    const componentsDir = path.join(process.cwd(), "src", "components");
+    const entries: SchemaEntry[] = [];
+
+    if (fs.existsSync(componentsDir)) {
+      for (const file of walkDirectory(componentsDir)) {
+        const uid = getComponentUidFromSchemaFile(file);
+        if (!matchesFilters(uid, include, exclude)) continue;
+        const schema = readSchema(file);
+        if (!schema) continue;
+        const modelName = `${path.basename(path.dirname(file))}.${path.parse(file).name}`;
+        entries.push({
+          kind: "component",
+          uid,
+          modelName,
+          interfaceName: toInterfaceName(modelName),
+          fileName: _.camelCase(modelName),
+          schema,
+          file,
+        });
+      }
+    }
+
+    if (fs.existsSync(apiDir)) {
+      // Only `schema.json` files describe content types; ignore other JSON (e.g. documentation output)
+      for (const file of walkDirectory(apiDir).filter((f) => path.basename(f) === "schema.json")) {
+        const uid = getApiUidFromSchemaFile(file, apiDir);
+        if (!matchesFilters(uid, include, exclude)) continue;
+        const schema = readSchema(file);
+        if (!schema) continue;
+        const modelName = path.basename(path.dirname(file));
+        entries.push({
+          kind: "api",
+          uid,
+          modelName,
+          interfaceName: toInterfaceName(modelName),
+          fileName: _.camelCase(modelName),
+          schema,
+          file,
+        });
+      }
+    }
+
+    // Warn about interface name collisions, which would silently overwrite each other
+    const seen = new Map<string, string>();
+    for (const entry of entries) {
+      const clash = builtInInterfaces.has(entry.interfaceName)
+        ? "a built-in type"
+        : seen.get(entry.interfaceName);
+      if (clash) {
+        strapi.log.warn(
+          `[gen-types] ${entry.uid} generates interface "${entry.interfaceName}", which clashes with ${clash}. ` +
+            `Use the "exclude" option to skip one of them.`
+        );
+      }
+      seen.set(entry.interfaceName, entry.uid);
+    }
+
+    return entries;
+  };
+
+  const buildBuiltIns = (extendTypes?: ExtendTypes) => ({
+    media: buildMediaFields(extendTypes?.Media) + "\n" + buildMediaFormatFields(extendTypes?.MediaFormat),
+    user: buildUserFields(extendTypes?.User),
+    role: buildRoleFields(extendTypes?.Role),
+    findOne: buildFindOnePayload(extendTypes?.FindOne),
+    findMany: buildFindManyPayload(extendTypes?.FindMany),
+  });
+
+  /**
+   * Generate interface strings keyed by interface name (used by the admin UI)
+   */
+  const generateInterfaceStrings = (
+    include?: Patterns,
+    exclude?: Patterns,
+    extendTypes?: ExtendTypes
+  ): Record<string, string> => {
+    const result: Record<string, string> = {};
+    for (const entry of collectSchemas(include, exclude)) {
+      result[entry.interfaceName] = generateInterfaceFromSchema(
+        entry.modelName,
+        entry.schema,
+        entry.kind === "component",
+        include,
+        exclude
+      ).interfaceString;
+    }
+    const builtIns = buildBuiltIns(extendTypes);
+    result.Media = builtIns.media;
+    result.User = builtIns.user;
+    result.Role = builtIns.role;
+    result.FindOnePayload = builtIns.findOne;
+    result.FindManyPayload = builtIns.findMany;
+    return result;
+  };
+
+  /**
+   * Generate TypeScript interfaces from Strapi schema files and write them to disk
+   */
+  const generateInterfaces = (
     outPath: string,
     singleFile: boolean,
     singleQuote: boolean = true,
     clearOutput: boolean = false,
-    include?: string[] | string,
-    exclude?: string[] | string,
-    extendTypes?: {
-      User?: string;
-      Role?: string;
-      Media?: string;
-      MediaFormat?: string;
-      FindOne?: string;
-      FindMany?: string;
-    }
+    include?: Patterns,
+    exclude?: Patterns,
+    extendTypes?: ExtendTypes
   ) => {
     try {
-      const apiDir = `${process.cwd()}/src/api`;
-      const componentsDir = `${process.cwd()}/src/components`;
-      const quoteSymbol = singleQuote ? `'` : `"`;
+      const quoteSymbol = singleQuote === false ? `"` : `'`;
+
       if (clearOutput) {
-        if (fs.existsSync(outPath)) {
-          const stat = fs.statSync(outPath);
-          if (stat.isDirectory()) {
-            fs.rmSync(outPath, { recursive: true, force: true });
-          } else {
-            fs.rmSync(outPath, { force: true });
-          }
-        }
+        assertSafeToClear(outPath);
+        fs.rmSync(outPath, { recursive: true, force: true });
       }
 
-      let schemaFiles = [];
-      if (fs.existsSync(apiDir))
-        schemaFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(apiDir);
-      let componentSchemaFiles = [];
-      if (fs.existsSync(componentsDir))
-        componentSchemaFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(componentsDir);
-
-      schemaFiles = schemaFiles.filter((schemaFile) =>
-        matchesFilters(getApiUidFromSchemaFile(schemaFile), include, exclude)
-      );
-      componentSchemaFiles = componentSchemaFiles.filter((schemaFile) =>
-        matchesFilters(getComponentUidFromSchemaFile(schemaFile), include, exclude)
-      );
-
-      let consolidatedInterfaces = "";
-      let consolidatedImports: Set<string> = new Set();
-      let consolidatedDeclaredModels: Set<string> = new Set();
-
-      componentSchemaFiles.forEach((schemaFile) => {
-        const schemaJson = fs.readFileSync(schemaFile, "utf-8");
-        const schema: StrapiSchema = destr(schemaJson);
-        const modelName = `${path.basename(path.dirname(schemaFile))}.${path.parse(schemaFile).name}`; // Use parent folder + file name as model name
-
-        // Generate the TypeScript interface
-        const { interfaceString, imports } = strapi
-          .service(`plugin::${pluginName}.service`)
-          .generateInterfaceFromSchema(modelName, schema, true, include, exclude);
-        const declaredModel = _.upperFirst(_.camelCase(modelName));
-
-        if (singleFile) {
-          // Consolidate interfaces and collect unique imports
-          consolidatedInterfaces += `\n${interfaceString}`;
-          imports.forEach((importedModel) => consolidatedImports.add(importedModel));
-          consolidatedDeclaredModels.add(declaredModel);
-        } else {
-          // Ensure output directory exists
-          if (!fs.existsSync(outPath)) {
-            fs.mkdirSync(outPath);
-          }
-          // Save the interface to a TypeScript file
-          const outputFilePath = path.resolve(outPath, `${_.camelCase(modelName)}.ts`);
-
-          // Generate imports for the interface (avoid self-imports)
-          const importStatements = imports
-            .filter((model) => model !== declaredModel)
-            .map((model) => constructImportLine(model, quoteSymbol))
-            .join("\n");
-
-          const fileContent = `${importStatements}\n\n${interfaceString}`;
-          fs.writeFileSync(outputFilePath, fileContent);
-          strapi.log.info(`Generated interface for ${modelName} at ${outputFilePath}`);
-        }
-      });
-
-      schemaFiles.forEach((schemaFile) => {
-        const schemaJson = fs.readFileSync(schemaFile, "utf-8");
-        const schema: StrapiSchema = destr(schemaJson);
-        const modelName = path.basename(path.dirname(schemaFile)); // Use parent folder name as model name
-
-        // Generate the TypeScript interface
-        const { interfaceString, imports } = strapi
-          .service(`plugin::${pluginName}.service`)
-          .generateInterfaceFromSchema(modelName, schema, false, include, exclude);
-        const declaredModel = _.upperFirst(_.camelCase(modelName));
-
-        if (singleFile) {
-          // Consolidate interfaces and collect unique imports
-          consolidatedInterfaces += `\n${interfaceString}`;
-          imports.forEach((importedModel) => consolidatedImports.add(importedModel));
-          consolidatedDeclaredModels.add(declaredModel);
-        } else {
-          // Ensure output directory exists
-          if (!fs.existsSync(outPath)) {
-            fs.mkdirSync(outPath);
-          }
-          // Save the interface to a TypeScript file
-          const outputFilePath = path.resolve(outPath, `${_.camelCase(modelName)}.ts`);
-
-          // Generate imports for the interface (avoid self-imports)
-          const importStatements = imports
-            .filter((model) => model !== declaredModel)
-            .map((model) => constructImportLine(model, quoteSymbol))
-            .join("\n");
-
-          const fileContent = `${importStatements}\n\n${interfaceString}`;
-          fs.writeFileSync(outputFilePath, fileContent);
-          strapi.log.info(`Generated interface for ${modelName} at ${outputFilePath}`);
-        }
-      });
+      const entries = collectSchemas(include, exclude);
+      const builtIns = buildBuiltIns(extendTypes);
 
       if (singleFile) {
-        // Add mediaFields, userFields, roleFields, findOnePayload, and findManyPayload to the consolidated
-        // interfaces file with custom fields
-        const mediaFieldsWithCustom =
-          buildMediaFields(extendTypes?.Media) + "\n" + buildMediaFormatFields(extendTypes?.MediaFormat);
-        const userFieldsWithCustom = buildUserFields(extendTypes?.User);
-        const roleFieldsWithCustom = buildRoleFields(extendTypes?.Role);
-        const findOnePayloadWithCustom = buildFindOnePayload(extendTypes?.FindOne);
-        const findManyPayloadWithCustom = buildFindManyPayload(extendTypes?.FindMany);
+        const declared = new Set([...builtInInterfaces, ...entries.map((e) => e.interfaceName)]);
+        const unresolved = new Set<string>();
+        let body = "";
 
-        consolidatedInterfaces += `\n${mediaFieldsWithCustom}\n${userFieldsWithCustom}\n${roleFieldsWithCustom}\n${findOnePayloadWithCustom}\n${findManyPayloadWithCustom}`;
+        for (const entry of entries) {
+          const { interfaceString, imports } = generateInterfaceFromSchema(
+            entry.modelName,
+            entry.schema,
+            entry.kind === "component",
+            include,
+            exclude
+          );
+          body += `\n${interfaceString}`;
+          imports.filter((name) => !declared.has(name)).forEach((name) => unresolved.add(name));
+        }
 
-        const builtInDeclaredModels = new Set([
-          "Media",
-          "MediaFormat",
-          "User",
-          "Role",
-          "FindOne",
-          "FindMany",
-        ]);
+        body += `\n${builtIns.media}\n${builtIns.user}\n${builtIns.role}\n${builtIns.findOne}\n${builtIns.findMany}`;
 
-        // Generate import statements for unresolved references only.
-        // Do not import models that are declared in the same consolidated file.
-        const importStatements = Array.from(consolidatedImports)
-          .filter((model) => !consolidatedDeclaredModels.has(model) && !builtInDeclaredModels.has(model))
+        const importStatements = Array.from(unresolved)
           .map((model) => constructImportLine(model, quoteSymbol))
           .join("\n");
 
-        const finalContent = importStatements
-          ? `${importStatements}\n\n${consolidatedInterfaces}`
-          : consolidatedInterfaces;
-        fs.writeFileSync(outPath, finalContent);
+        fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+        fs.writeFileSync(outPath, importStatements ? `${importStatements}\n\n${body}` : body);
         strapi.log.info(`Generated consolidated interfaces at ${outPath}`);
-      }
-      if (!singleFile) {
-        // ensure outPath exists
-        if (!fs.existsSync(outPath)) {
-          fs.mkdirSync(outPath);
+      } else {
+        fs.mkdirSync(outPath, { recursive: true });
+
+        for (const entry of entries) {
+          const { interfaceString, imports } = generateInterfaceFromSchema(
+            entry.modelName,
+            entry.schema,
+            entry.kind === "component",
+            include,
+            exclude
+          );
+          const importStatements = imports
+            .filter((model) => model !== entry.interfaceName)
+            .map((model) => constructImportLine(model, quoteSymbol))
+            .join("\n");
+          const outputFilePath = path.resolve(outPath, `${entry.fileName}.ts`);
+          fs.writeFileSync(outputFilePath, `${importStatements}\n\n${interfaceString}`);
+          strapi.log.info(`Generated interface for ${entry.modelName} at ${outputFilePath}`);
         }
-        // Create the files for userFields, roleFields, findOnePayload, and findManyPayload with custom fields
-        // Add role import to userFields
-        const roleImport = constructImportLine("Role", quoteSymbol) + "\n";
 
-        const userFieldsWithCustom = buildUserFields(extendTypes?.User);
-        const roleFieldsWithCustom = buildRoleFields(extendTypes?.Role);
-        const mediaFieldsWithCustom =
-          buildMediaFields(extendTypes?.Media) + "\n" + buildMediaFormatFields(extendTypes?.MediaFormat);
-        const findOnePayloadWithCustom = buildFindOnePayload(extendTypes?.FindOne);
-        const findManyPayloadWithCustom = buildFindManyPayload(extendTypes?.FindMany);
-
-        fs.writeFileSync(path.resolve(outPath, "user.ts"), roleImport + userFieldsWithCustom);
-        fs.writeFileSync(path.resolve(outPath, "role.ts"), roleFieldsWithCustom);
-        fs.writeFileSync(path.resolve(outPath, "media.ts"), mediaFieldsWithCustom);
-        fs.writeFileSync(path.resolve(outPath, "findOnePayload.ts"), findOnePayloadWithCustom);
-        fs.writeFileSync(path.resolve(outPath, "findManyPayload.ts"), findManyPayloadWithCustom);
+        fs.writeFileSync(
+          path.resolve(outPath, "user.ts"),
+          constructImportLine("Role", quoteSymbol) + "\n" + builtIns.user
+        );
+        fs.writeFileSync(path.resolve(outPath, "role.ts"), builtIns.role);
+        fs.writeFileSync(path.resolve(outPath, "media.ts"), builtIns.media);
+        fs.writeFileSync(path.resolve(outPath, "findOnePayload.ts"), builtIns.findOne);
+        fs.writeFileSync(path.resolve(outPath, "findManyPayload.ts"), builtIns.findMany);
       }
 
-      // Update generation stats on success
       generationStats = {
         lastGenerated: new Date().toISOString(),
         status: "success",
         errorMessage: undefined,
       };
     } catch (error: any) {
-      // Update generation stats on error
       generationStats = {
         lastGenerated: new Date().toISOString(),
         status: "error",
-        errorMessage: error.message || "Unknown error during type generation",
+        errorMessage: error?.message || "Unknown error during type generation",
       };
-      strapi.log.error("Failed to generate types:", error);
+      strapi.log.error(`Failed to generate types: ${error?.message ?? error}`);
       throw error;
     }
-  },
+  };
 
   /**
    * Get generation statistics for the dashboard widget
    */
-  getGenerationStats: () => {
+  const getGenerationStats = () => {
     const config: GenTypesConfig = strapi.config.get("plugin::gen-types");
-    const apiDir = `${process.cwd()}/src/api`;
-    const componentsDir = `${process.cwd()}/src/components`;
 
     let apiCount = 0;
     let componentCount = 0;
-
     try {
-      if (fs.existsSync(apiDir)) {
-        const apiFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(apiDir);
-        apiCount = apiFiles.filter((file) =>
-          matchesFilters(getApiUidFromSchemaFile(file), config?.include, config?.exclude)
-        ).length;
-      }
-
-      if (fs.existsSync(componentsDir)) {
-        const componentFiles = strapi.service(`plugin::${pluginName}.service`).walkDirectory(componentsDir);
-        componentCount = componentFiles.filter((file) =>
-          matchesFilters(getComponentUidFromSchemaFile(file), config?.include, config?.exclude)
-        ).length;
-      }
-    } catch (error) {
-      strapi.log.error("Error counting types:", error);
+      const entries = collectSchemas(config?.include, config?.exclude);
+      apiCount = entries.filter((e) => e.kind === "api").length;
+      componentCount = entries.filter((e) => e.kind === "component").length;
+    } catch (error: any) {
+      strapi.log.error(`Error counting types: ${error?.message ?? error}`);
     }
 
     const hasFilters =
-      (config?.include && config.include.length > 0) || (config?.exclude && config.exclude.length > 0);
-
-    const hasExtendedTypes = config?.extendTypes && Object.keys(config.extendTypes).length > 0;
+      normalizePatterns(config?.include).length > 0 || normalizePatterns(config?.exclude).length > 0;
+    const hasExtendedTypes = !!config?.extendTypes && Object.keys(config.extendTypes).length > 0;
 
     return {
       lastGenerated: generationStats.lastGenerated,
@@ -552,12 +518,23 @@ const service = ({ strapi }: { strapi: Core.Strapi }) => ({
       apiTypes: apiCount,
       componentTypes: componentCount,
       outputLocation: config?.outputLocation || "src/genTypes",
-      singleFile: config?.singleFile || false,
+      singleFile: !!config?.singleFile,
       hasFilters,
       hasExtendedTypes,
       isProduction: process.env.NODE_ENV === "production",
     };
-  },
-});
+  };
+
+  return {
+    walkDirectory,
+    getModelNameFromTarget,
+    generateTypeForAttribute,
+    generateInterfaceFromSchema,
+    collectSchemas,
+    generateInterfaceStrings,
+    generateInterfaces,
+    getGenerationStats,
+  };
+};
 
 export default service;

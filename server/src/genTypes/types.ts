@@ -22,6 +22,7 @@ export type StrapiAttribute = {
   multiple?: boolean;
   repeatable?: boolean;
   component?: string;
+  components?: string[]; // Allowed components for dynamic zones
   conditions?: Conditions;
 };
 
