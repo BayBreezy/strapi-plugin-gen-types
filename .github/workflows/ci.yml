@@ -28,6 +28,11 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
 
+      # Node 22 ships with npm 10, which expects optional peer dependencies in the lockfile
+      # and rejects lockfiles written by npm 11. Use npm 11 everywhere so `npm ci` agrees.
+      - name: Use npm 11
+        run: npm install -g npm@11 && npm --version
+
       - name: Install dependencies
         run: npm ci
 
