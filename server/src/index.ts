@@ -14,6 +14,7 @@ import routes from "./routes";
 import services from "./services";
 
 export type { GenTypesConfig } from "./config";
+export { runCli } from "./cli";
 
 export default {
   register,

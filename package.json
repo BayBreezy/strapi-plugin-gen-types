@@ -36,8 +36,12 @@
       "default": "./dist/server/index.js"
     }
   },
+  "bin": {
+    "strapi-gen-types": "./bin/strapi-gen-types.js"
+  },
   "files": [
-    "dist"
+    "dist",
+    "bin"
   ],
   "scripts": {
     "afterClone": "rm -rf dist node_modules package-lock.json && npm install",
